@@ -344,7 +344,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "After deleting servers/volumes, wait until they are gone before "
-            "continuing (default: on in CI or with --yes)"
+            "continuing (default: on)"
         ),
     )
     parser.add_argument(
@@ -394,14 +394,13 @@ def parse_args() -> argparse.Namespace:
 
 
 def runtime_options_from_args(args: argparse.Namespace) -> RuntimeOptions:
-    wait = args.wait
-    if wait is None:
-        wait = bool(args.yes) or is_ci()
+    # Default wait on for any real delete path (interactive confirm or --yes).
+    wait = True if args.wait is None else bool(args.wait)
 
     return RuntimeOptions(
         quiet=bool(args.quiet),
         fail_fast=bool(args.fail_fast),
-        wait=bool(wait),
+        wait=wait,
         wait_timeout=max(1, int(args.wait_timeout)),
         wait_interval=max(0.1, float(args.wait_interval)),
         command_timeout=max(1, int(args.command_timeout)),
@@ -978,6 +977,48 @@ def fixed_ip_subnet_ids(port: dict[str, object]) -> list[str]:
     return []
 
 
+def remove_interface_from_router(
+    conn: Any,
+    router_id: str,
+    *,
+    subnet_id: str | None = None,
+    port_id: str | None = None,
+) -> None:
+    """Call remove_interface_from_router across openstacksdk versions.
+
+    Older SDKs (e.g. 4.10) use subnet_id=/port_id=; newer ones use subnet=/port=.
+    """
+    import inspect
+
+    method = conn.network.remove_interface_from_router
+    params = inspect.signature(method).parameters
+    kwargs: dict[str, str] = {}
+    if subnet_id:
+        if "subnet_id" in params:
+            kwargs["subnet_id"] = subnet_id
+        elif "subnet" in params:
+            kwargs["subnet"] = subnet_id
+        else:
+            kwargs["subnet_id"] = subnet_id
+    elif port_id:
+        if "port_id" in params:
+            kwargs["port_id"] = port_id
+        elif "port" in params:
+            kwargs["port"] = port_id
+        else:
+            kwargs["port_id"] = port_id
+    else:
+        raise CleanupError("subnet_id or port_id is required to remove a router interface")
+
+    method(router_id, **kwargs)
+
+
+def is_router_interface_port(port: dict[str, object]) -> bool:
+    """True for detachable router interfaces (not SNAT/HA auto ports)."""
+    owner = normalized_resource_value(port, "Device Owner")
+    return owner.startswith("network:router_interface")
+
+
 def remove_router_port(
     conn: Any,
     router_id: str,
@@ -991,22 +1032,44 @@ def remove_router_port(
             raise FailFastError(f"Router port missing ID on router {router_id}")
         return False
 
+    # DVR SNAT / other auto ports disappear when the interface is removed.
+    if not is_router_interface_port(port):
+        log_info(
+            f"Skipping auto-managed router port "
+            f"{resource_label(PORT_KIND, port)} "
+            f"({resource_value(port, 'Device Owner')})",
+            options,
+        )
+        return True
+
     label = resource_label(PORT_KIND, port)
     subnet_ids = fixed_ip_subnet_ids(port)
     for subnet_id in subnet_ids:
         if run_sdk_action(
             f"Removing subnet {subnet_id} from router {router_id}",
-            lambda sid=subnet_id: conn.network.remove_interface_from_router(
-                router_id, subnet=sid
+            lambda sid=subnet_id: remove_interface_from_router(
+                conn, router_id, subnet_id=sid
             ),
             options,
+            ignore_patterns=(
+                "cannot be removed",
+                "not attached",
+                "could not be found",
+                "not found",
+            ),
         ):
             return True
 
     return run_sdk_action(
         f"Removing port {label} from router {router_id}",
-        lambda: conn.network.remove_interface_from_router(router_id, port=port_id),
+        lambda: remove_interface_from_router(conn, router_id, port_id=port_id),
         options,
+        ignore_patterns=(
+            "cannot be removed",
+            "not attached",
+            "could not be found",
+            "not found",
+        ),
     )
 
 

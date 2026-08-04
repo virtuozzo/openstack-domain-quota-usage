@@ -70,7 +70,7 @@ python3 openstack-project-cleanup.py --yes --wait --fail-fast --quiet PROJECT_NA
 
 Useful CI options:
 
-- `--wait` / `--no-wait` — wait for async server/volume deletes (default on in CI or with `--yes`)
+- `--wait` / `--no-wait` — wait for async server/volume deletes (default: on)
 - `--wait-timeout` / `--wait-interval` — wait polling controls (defaults: 600s / 5s)
 - `--command-timeout` — OpenStack API request timeout (default: 120s)
 - `--fail-fast` — abort on the first deletion failure
